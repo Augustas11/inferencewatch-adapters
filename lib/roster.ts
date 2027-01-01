@@ -1,0 +1,1982 @@
+// Canonical roster and data-tier model for inference.watch.
+//
+// Rules this file enforces (plan §5):
+//   - A tier is a PROPERTY OF THE DATA, not a verdict on the protocol. Label: "sparse",
+//     never "bad protocol".
+//   - A missing metric is `absent` WITH A REASON. Never 0, never a guess dressed as fact.
+//   - Every value carries a class: observed | derived | claimed.
+//   - Tiers are COMPUTED from adapter manifests, not hand-assigned. See computeTier().
+//
+// Everything below was verified by request on 2026-11-04; the evidence for each claim
+// lives in data/probes/*.json and is referenced in docs/data-contract.md.
+
+export type Family = 'compute' | 'subnet' | 'router' | 'tee' | 'standalone';
+
+export type ChainId =
+  | 'base'
+  | 'bittensor'
+  | 'solana'
+  | 'ethereum'
+  | 'arbitrum'
+  | 'near'
+  | 'zerog'
+  | 'cosmos'
+  | 'sui'
+  | 'oasis'
+  | 'pearl'
+  | 'robinhood'
+  | 'multi'
+  | 'offchain';
+
+export const CHAIN_META: Readonly<Record<ChainId, { readonly label: string; readonly color: string }>> = {
+  base: { label: 'Base', color: '#3b82f6' },
+  bittensor: { label: 'Bittensor', color: '#e4e4e7' },
+  solana: { label: 'Solana', color: '#a855f7' },
+  ethereum: { label: 'Ethereum', color: '#627eea' },
+  arbitrum: { label: 'Arbitrum', color: '#28a0f0' },
+  near: { label: 'NEAR', color: '#00ec97' },
+  zerog: { label: '0G', color: '#22c55e' },
+  cosmos: { label: 'Akash / Cosmos', color: '#ef4444' },
+  sui: { label: 'Sui', color: '#4da2ff' },
+  oasis: { label: 'Oasis', color: '#0092f6' },
+  pearl: { label: 'Pearl L1', color: '#d4a853' },
+  robinhood: { label: 'Robinhood Chain', color: '#4ade80' },
+  multi: { label: 'Multi-chain', color: '#94a3b8' },
+  offchain: { label: 'Off-chain / TEE', color: '#71717a' },
+};
+
+export type Metric =
+  // core, L1 (plan §6)
+  | 'volume_usd'
+  | 'tokens_total'
+  | 'requests_count'
+  | 'active_sellers'
+  | 'active_buyers'
+  | 'savings_pct_median'
+  | 'health_pct'
+  // economics
+  | 'fees_usd'
+  | 'protocol_take_pct'
+  | 'tokens_paid'
+  | 'tokens_free'
+  | 'tokens_24h'
+  | 'tokens_24h_openrouter'
+  | 'settles_count'
+  | 'staked_usd'
+  | 'stakers_count'
+  // market / catalog
+  | 'models_count'
+  | 'offers_count'
+  | 'price_in_per_1m'
+  | 'price_out_per_1m'
+  // supply
+  | 'gpu_allocatable'
+  | 'gpu_allocated'
+  // token
+  | 'mcap'
+  | 'holders'
+  | 'staked_pct'
+  | 'emissions'
+  | 'burns';
+
+export type DataClass = 'observed' | 'derived' | 'claimed';
+
+/**
+ * Why we could not read something. Always about OUR side: a key we do not hold, an origin that
+ * was down when we looked, a payload that truncates, a reader not built yet. It is never a claim
+ * about what the protocol publishes — that is what `absent` is for.
+ */
+export type Blocker =
+  | 'network'
+  | 'key'
+  | 'origin-down'
+  | 'retired'
+  | 'not-built'
+  | 'truncated'
+  | 'upstream-missing';
+
+export type Coverage =
+  | { status: 'observed'; adapter: string; class: DataClass }
+  | { status: 'derived'; adapter: string; class: DataClass; formula: string }
+  /** We could not read it, but we do not know that it is absent. Never shown as a gap in the protocol. */
+  | { status: 'unverified'; reason: string; blocker: Blocker }
+  /** The protocol genuinely does not publish this. This is a fact about the data. */
+  | { status: 'absent'; reason: string };
+
+export type AdapterClass = 'token' | 'catalog' | 'settlement' | 'market' | 'subnet';
+
+export type SourceRef = {
+  /** Adapter class that reads it (plan §7). */
+  adapterClass: AdapterClass;
+  /** Human-readable endpoint, verified on the date above. */
+  endpoint: string;
+  /** What we saw when we probed it. */
+  probe: 'json' | 'html' | 'error' | 'key-required' | 'gone';
+  /** Verbatim fact from the probe, so the claim is auditable. */
+  evidence: string;
+  /** Does the payload carry its own timestamp? If not we must stamp fetched_at. */
+  ownTimestamp: boolean;
+  note?: string;
+};
+
+export type Protocol = {
+  slug: string;
+  name: string;
+  family: Family;
+  /** Documented home or settlement blockchain ecosystem, when established. */
+  chain: ChainId;
+  /** True when tracked solely as a Web2 / centralized benchmark and excluded from decentralized sums. */
+  web2Benchmark?: boolean;
+  /** Public product endpoints (docs, dashboard, API root). */
+  homepages: string[];
+  sources: SourceRef[];
+  /** Metric -> coverage. Absent metrics must explain themselves. */
+  coverage: Partial<Record<Metric, Coverage>>;
+  /** Token identifiers resolved from live registries on 2026-11-04. */
+  token?: { coingeckoId?: string; defillamaSlug?: string; symbol: string };
+  /** TVL at probe time, kept as EVIDENCE ONLY. Never rendered: live TVL comes from the token adapter's defillama_tvl_usd metric, so there is exactly one truth. */
+  tvlAtProbeUsd?: number | null;
+  /** Independent dashboards that already cover this protocol (competitor context). */
+  thirdPartyStats?: string[];
+  /**
+   * One or two sentences about the protocol, written by a human, WITHOUT numbers.
+   * Optional on purpose (plan §11, decision 1): v1 ships seven pages with no description rather
+   * than 24 machine-generated ones. If the field is absent, the section is not rendered and
+   * nothing is generated in its place.
+   */
+  about?: string;
+  /** Public links that are not the site itself. Rendered only where present. */
+  links?: { docs?: string; github?: string; dashboard?: string };
+};
+
+const absent = (reason: string): Coverage => ({ status: 'absent', reason });
+
+const unverified = (
+  reason: string,
+  blocker: Blocker,
+): Coverage => ({ status: 'unverified', reason, blocker });
+
+/**
+ * The roster. 22 protocols across 5 families.
+ *
+ * Tier is intentionally NOT stored here: computeTier() derives it. If a protocol gains
+ * a settlement API tomorrow, its tier must move without editing this file by hand.
+ */
+export const PROTOCOLS: Protocol[] = [
+  // ─────────────────────────────── Router / aggregator ───────────────────────────────
+  {
+    slug: 'antseed',
+    name: 'AntSeed',
+    family: 'router',
+    chain: 'base',
+    homepages: ['https://antseed.com', 'https://antseedstats.com'],
+    sources: [
+      {
+        adapterClass: 'settlement',
+        endpoint: 'https://antseedstats.com/',
+        probe: 'json',
+        evidence:
+          'Content negotiation: Accept: application/json returns {data:{lifetime:{settled_usd:"351355.58",fees_usd:"13967.71",settles:685709,buyers:1519,sellers:259,tokens_in:342979826195,tokens_out:23045717616,requests:20702113},windows:{24h:{...}}},meta:{...}}',
+        ownTimestamp: false,
+        note: 'Reference density point: settlement + buyers + sellers + 24h windows in one payload.',
+      },
+      {
+        adapterClass: 'settlement',
+        endpoint: 'https://antseedstats.com/api/v1/overview',
+        probe: 'error',
+        evidence: '{"error":{"code":"not_found","message":"No such endpoint. See https://antseedstats.com/developers"}}',
+        ownTimestamp: false,
+        note: 'Guessing paths wastes probes. Reading /developers exposed /api/v1/openapi.json with 44 documented paths.',
+      },
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://antseedstats.com/api/v1/models',
+        probe: 'json',
+        evidence:
+          'HTTP 200, 65 271 bytes, {data:{total:869, top_today:{sales:[{model:"openai-gpt-6-astra",display:"GPT-6 Astra",settled_micro:551678444,settled_usd:"551.68",buyers:38}]}, models:[...100 per page]}, meta:{...}}',
+        ownTimestamp: false,
+        note: '869 models. This is what makes models_count genuinely observable instead of assumed.',
+      },
+      {
+        adapterClass: 'market',
+        endpoint: 'https://antseedstats.com/api/v1/prices?limit=1500',
+        probe: 'json',
+        evidence:
+          'HTTP 200, {data:{total:2424, listings:[{seller:"0x76e3...",seller_name:"Bosphorus Compute",model:"0gm-1-0-35b-a3b",input_usd_per_m:0.06,output_usd_per_m:0.36,free:false,list_input_usd_per_m:null,list_source:null,save_pct:null,reputation:18.2,verified:false,organic:true}]}}',
+        ownTimestamp: false,
+        note: 'Per-offer prices WITH list price and save_pct: savings are measured against the official price, not the protocol price.',
+      },
+      {
+        adapterClass: 'market',
+        endpoint: 'https://antseedstats.com/api/v1/network/health',
+        probe: 'json',
+        evidence:
+          'HTTP 200, {data:{at_ts:1793786701, services:2596, reported:951, failing:49, healthy:900, unknown:2, not_served:19, sellers:75, sellers_reporting:28, requests_last_hour:20283, by_seller:[...]}}',
+        ownTimestamp: true,
+        note: 'health_pct = healthy / reported = 94.6%, which matches the 95% shown on the dashboard.',
+      },
+      {
+        adapterClass: 'market',
+        endpoint: 'https://antseedstats.com/api/v1/staking/pools',
+        probe: 'json',
+        evidence:
+          'HTTP 200, {data:{epoch:29, total_stake_ants:1570595.45, total_principal_ants:1553048.13, total_power_ants:134521495.29, restake_bonus_pct:5, max_lock_epochs:104, budget_ants:105500, degraded:false, rows:[{agent_id:44694,seller:"0x1d90...",name:"Open Forge",stake_ants:90208.6,power_share_pct:4.09}]}}',
+        ownTimestamp: false,
+        note: 'Stake is ANTS-denominated; USD is derived from the token price, never stored as observed.',
+      },
+      {
+        adapterClass: 'settlement',
+        endpoint: 'https://antseedstats.com/api/v1/sellers',
+        probe: 'json',
+        evidence:
+          'HTTP 200, {data:{total, sellers:[{address:"0x1d90f467689d499dc435e5744b4613c3203eb0aa",agent_id:"44694",name:"Open Forge",verified:false,live:true,revenue_usd:"9521.66",fees_usd:"365.20",settles:12812,channels:5534,tokens:7331780476,requests:358573,models:64,reputation:76.34}]}}',
+        ownTimestamp: false,
+        note: 'Stable 0x addresses: per-seller pages are in scope for AntSeed only. Not yet collected (seller_metrics table is ready).',
+      },
+    ],
+    coverage: {
+      volume_usd: { status: 'observed', adapter: 'settlement', class: 'observed' },
+      fees_usd: { status: 'observed', adapter: 'settlement', class: 'observed' },
+      settles_count: { status: 'observed', adapter: 'settlement', class: 'observed' },
+      active_buyers: { status: 'observed', adapter: 'settlement', class: 'observed' },
+      active_sellers: { status: 'observed', adapter: 'settlement', class: 'observed' },
+      tokens_total: {
+        status: 'derived',
+        adapter: 'settlement',
+        class: 'derived',
+        formula: 'tokens_in + tokens_out',
+      },
+      requests_count: { status: 'observed', adapter: 'settlement', class: 'observed' },
+      protocol_take_pct: {
+        status: 'derived',
+        adapter: 'settlement',
+        class: 'derived',
+        formula: 'fees_usd / volume_usd * 100',
+      },
+      models_count: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      offers_count: { status: 'observed', adapter: 'market', class: 'observed' },
+      price_in_per_1m: { status: 'observed', adapter: 'market', class: 'observed' },
+      price_out_per_1m: { status: 'observed', adapter: 'market', class: 'observed' },
+      savings_pct_median: {
+        status: 'derived',
+        adapter: 'market',
+        class: 'derived',
+        formula: 'median(save_pct) over /api/v1/prices listings that publish `list_input_usd_per_m`',
+      },
+      health_pct: {
+        status: 'derived',
+        adapter: 'market',
+        class: 'derived',
+        formula: 'healthy / reported * 100 from /api/v1/network/health',
+      },
+      stakers_count: { status: 'observed', adapter: 'market', class: 'observed' },
+      staked_pct: { status: 'observed', adapter: 'market', class: 'observed' },
+      tokens_free: { status: 'observed', adapter: 'settlement', class: 'observed' },
+      staked_usd: unverified(
+        'Stake is observable (staked_ants from /api/v1/staking/pools) but the ANTS/USD price is not: CoinGecko returned supply and no price for this asset on 2026-11-04. lib/derive.ts will produce it as soon as a price exists.',
+        'upstream-missing',
+      ),
+    },
+    token: { symbol: 'ANTS', coingeckoId: 'antseed', defillamaSlug: 'antseed' },
+    tvlAtProbeUsd: 24205.45,
+    thirdPartyStats: ['https://antseedstats.com'],
+  },
+  {
+    slug: 'surplus',
+    name: 'Surplus Intelligence',
+    family: 'router',
+    chain: 'base',
+    homepages: ['https://www.surplusintelligence.ai'],
+    sources: [
+      {
+        adapterClass: 'market',
+        endpoint: 'https://api.surplusintelligence.ai/api/markets',
+        probe: 'json',
+        evidence:
+          'HTTP 200, 1 239 427 bytes, top-level {markets:[385]}. Per market 43 fields including {model, num_sellers, seller_count, healthy_seller_count, best_input_per_1m, best_output_per_1m, direct_input_per_1m, direct_output_per_1m, best_discount_pct, median_live_discount_pct, discounted_liquidity_usd, volume_24h, volume_7d, requests_24h, requests_7d, uptime_pct, ttft_p50_ms, tps_p50, input_tokens_24h, output_tokens_24h, providers:[...]}.',
+        ownTimestamp: false,
+        note:
+          'Money fields are MICRO-USD: direct_input_per_1m/1e6 reproduces the official list price on 4 of 5 well-known models ($5.00/$25.00 for claude-opus-4.7, $0.25/$2.00 for gpt-5-mini, $1.50/$9.00 for gemini-3-5-flash). Hence sum(volume_24h)=9 326 035 059 micro = $9 326.04 per 24h. No timestamp in payload -> we must stamp fetched_at. providers[] is TRUNCATED (see coverage).',
+      },
+      {
+        adapterClass: 'market',
+        endpoint: 'https://api.surplusintelligence.ai/api/analytics/usage',
+        probe: 'json',
+        evidence:
+          'HTTP 200 JSON (keyless, history since 2026-03-26) exposing daily[] {input_tokens, output_tokens, cache_tokens, uncached_input_tokens, requests, buyer_micro, direct_micro, saved_micro}, discount_histogram_7d, discount_7d, model_split, media_split, and today_projection.',
+        ownTimestamp: true,
+        note: 'First-party daily cache composition, realized discount (1 - buyer_micro/direct_micro), and 7d discount histogram.',
+      },
+    ],
+    coverage: {
+      volume_usd: {
+        status: 'derived',
+        adapter: 'market',
+        class: 'derived',
+        formula: 'sum(volume_24h) / 1e6 — the payload is micro-USD, proven by reproducing official list prices in scripts/crosscheck.ts',
+      },
+      requests_count: { status: 'observed', adapter: 'market', class: 'observed' },
+      offers_count: unverified(
+        'providers[] is truncated: in 277 of 385 markets (71.9%) num_sellers exceeds the number of provider records (worst case 97 vs 8). Summing providers[] undercounts real supply by ~4.7x (1 275 records vs 6 032 declared sellers).',
+        'truncated',
+      ),
+      active_sellers: unverified(
+        'Cannot be computed without double counting: sellers repeat across models and providers[] is truncated. A distinct-provider count needs the per-offer feed, which is not public.',
+        'truncated',
+      ),
+      models_count: { status: 'observed', adapter: 'market', class: 'observed' },
+      price_in_per_1m: { status: 'observed', adapter: 'market', class: 'observed' },
+      price_out_per_1m: { status: 'observed', adapter: 'market', class: 'observed' },
+      savings_pct_median: { status: 'observed', adapter: 'market', class: 'observed' },
+      health_pct: {
+        status: 'derived',
+        adapter: 'market',
+        class: 'derived',
+        formula: 'weighted mean of uptime_pct by requests_24h across markets',
+      },
+      tokens_total: {
+        status: 'derived',
+        adapter: 'market',
+        class: 'derived',
+        formula: 'sum(input_tokens_24h + output_tokens_24h) across markets',
+      },
+      active_buyers: absent('Surplus does not publish buyer identities or counts in /api/markets.'),
+    },
+    token: { symbol: 'SURPLUS', coingeckoId: 'surplus-intelligence' },
+  },
+  {
+    slug: 'orbio',
+    name: 'Orbio',
+    family: 'router',
+    chain: 'robinhood',
+    homepages: ['https://orbio.so', 'https://orbioindex.dev'],
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://api.orbio.so/v1/models',
+        probe: 'key-required',
+        evidence:
+          'Brand migrated from orbio.xyz to orbio.so; api.orbio.so/v1/models requires authentication. Third-party orbioindex.dev indexes Robinhood Chain contracts.',
+        ownTimestamp: false,
+        note: 'orbioindex.dev is a THIRD-PARTY index, not the protocol itself.',
+      },
+    ],
+    coverage: {
+      models_count: absent('Protocol-level catalog not read yet; only a third-party index was reachable.'),
+      offers_count: absent('Orderbook lives behind orbioindex.dev, whose licence and rate limits are unverified.'),
+      volume_usd: absent('No first-party volume endpoint confirmed.'),
+      active_sellers: absent('No first-party seller endpoint confirmed.'),
+      mcap: absent('No token resolved for Orbio on CoinGecko on 2026-11-04. The only "orbio" asset found is an unrelated token (pikamoon), so no market cap is published.'),
+    },
+    token: { symbol: 'ORBIO', defillamaSlug: 'orbio' },
+    tvlAtProbeUsd: 0,
+    thirdPartyStats: ['https://orbioindex.dev'],
+  },
+
+  // ─────────────────────────────────── TEE / private ───────────────────────────────────
+  {
+    slug: 'venice',
+    name: 'Venice',
+    family: 'tee',
+    chain: 'base',
+    homepages: ['https://venice.ai'],
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://api.venice.ai/api/v1/models',
+        probe: 'json',
+        evidence:
+          'HTTP 200, 172 646 bytes, {data:[{id:"gemini-4-argon",context_length:1000000,created:1791849600,model_spec:{pricing:{input:{usd:2.5,diem:2.5},output:{usd:12.5,diem:12.5}}}}]}; 139 models; carries `created` epoch so timestamped.',
+        ownTimestamp: true,
+        note: 'Prices published in USD and DIEM. List price, not realised price.',
+      },
+    ],
+    coverage: {
+      models_count: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      price_in_per_1m: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      price_out_per_1m: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      tokens_24h_openrouter: { status: 'observed', adapter: 'market', class: 'observed' },
+      fees_usd: { status: 'observed', adapter: 'market', class: 'observed' },
+      staked_pct: { status: 'observed', adapter: 'market', class: 'observed' },
+      volume_usd: absent('Venice publishes no direct network settlement volume or request counts publicly; DeFiLlama tracks protocol fees separately.'),
+      active_sellers: absent('Venice is centrally operated; there are no independent sellers to count.'),
+      savings_pct_median: absent('No discounted marketplace: list price is the price.'),
+      mcap: { status: 'observed', adapter: 'token', class: 'observed' },
+    },
+    token: { symbol: 'VVV', coingeckoId: 'venice-token' },
+    thirdPartyStats: ['https://venicestats.com'],
+  },
+  {
+    slug: 'nearai',
+    name: 'NEAR AI',
+    family: 'tee',
+    chain: 'near',
+    homepages: ['https://near.ai', 'https://cloud.near.ai'],
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://cloud-api.near.ai/v1/models',
+        probe: 'json',
+        evidence:
+          'HTTP 200, 65 689 bytes, {object:"list",data:[{id:"anthropic/claude-fable-5",created:1785525829,pricing:{input:10,output:50,prompt:"0.00001",completion:"0.00005"}}]}; 64 models.',
+        ownTimestamp: true,
+      },
+    ],
+    coverage: {
+      models_count: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      price_in_per_1m: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      price_out_per_1m: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      tokens_total: { status: 'observed', adapter: 'market', class: 'observed' },
+      tokens_24h: { status: 'observed', adapter: 'market', class: 'observed' },
+      tokens_24h_openrouter: { status: 'observed', adapter: 'market', class: 'observed' },
+      volume_usd: absent('No public USD settlement volume endpoint; native /stats publishes token counts only.'),
+      active_sellers: absent('TEE serving is operated as a single cloud; no seller market published.'),
+      mcap: { status: 'observed', adapter: 'token', class: 'observed' },
+    },
+    token: { symbol: 'NEAR', coingeckoId: 'near' },
+  },
+  {
+    slug: 'phala',
+    name: 'Phala Network',
+    family: 'tee',
+    chain: 'ethereum',
+    homepages: ['https://phala.network', 'https://analytics.phala.network'],
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://api.redpill.ai/v1/models',
+        probe: 'json',
+        evidence:
+          'HTTP 200, 68 488 bytes, 65 models. Per model: {id, name, created, context_length, max_output_length, pricing:{prompt:"0.00000025", completion:"0.000002"}, is_tee, providers:[...], input_modalities}.',
+        ownTimestamp: true,
+        note: 'RedPill is the OpenAI-compatible gateway in front of Phala. `is_tee` and `providers[]` make this the only roster source exposing attestation flags and per-model provider lists at once.',
+      },
+      {
+        adapterClass: 'market',
+        endpoint: 'https://analytics.phala.network/api/data',
+        probe: 'json',
+        evidence:
+          'HTTP 200, 2 139 152 bytes, own generatedAt:"2026-11-04T10:27:57.451Z". Top-level: {generatedAt, realtime, live:{timestamp, blockNumber, circulation, vaultTotalAssets, sharePrice, apr, stakers, claims}, circulation[2256], chainCirculation[2256], vault[663], claims[660], cloud[705], projection}. cloud rows: {date, totalUsers, totalVms, runningVms, totalVcpu, runningVcpu, activeUsers}.',
+        ownTimestamp: true,
+        note: 'Requires egress outside RU; reached via residential proxy. 705 days of daily history — the richest public TEE dataset in the roster.',
+      },
+      {
+        adapterClass: 'market',
+        endpoint: 'https://analytics.phala.network/api/stats',
+        probe: 'error',
+        evidence: 'HTTP 404: the real route is /api/data, discovered by reading the SPA shell for /api/ strings.',
+        ownTimestamp: false,
+        note: 'Kept as an audit trail: guessing API paths wastes probes, reading the shell does not.',
+      },
+    ],
+    coverage: {
+      models_count: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      price_in_per_1m: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      price_out_per_1m: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      stakers_count: { status: 'observed', adapter: 'market', class: 'observed' },
+      active_sellers: absent('Phala publishes stakers (PHA held in the staking vault), which is a different population from inference operators. The number is published as `stakers_count`, not as sellers.'),
+      staked_usd: {
+        status: 'derived',
+        adapter: 'market',
+        class: 'derived',
+        formula: 'staked_pha * price_usd(PHA), recomputed from stored inputs by lib/derive.ts',
+      },
+      staked_pct: {
+        status: 'derived',
+        adapter: 'market',
+        class: 'derived',
+        formula: 'staked PHA / circulating supply * 100, both from /api/data',
+      },
+      volume_usd: absent(
+        'No USD settlement volume is published. Vault assets are stake, cloud rows are VM counts — neither is revenue, and multiplying them by a price would be an estimate dressed as a fact.',
+      ),
+      requests_count: absent('Phala publishes VM and user counts, not request counts.'),
+      mcap: { status: 'observed', adapter: 'token', class: 'observed' },
+    },
+    token: { symbol: 'PHA', coingeckoId: 'pha' },
+    thirdPartyStats: ['https://analytics.phala.network'],
+  },
+  {
+    slug: 'nesa',
+    name: 'Nesa',
+    family: 'tee',
+    chain: 'cosmos',
+    homepages: ['https://www.nesa.ai'],
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://www.nesa.ai/',
+        probe: 'html',
+        evidence: 'HTTP 200, 382 066 bytes of HTML shell; no JSON API discovered on the root.',
+        ownTimestamp: false,
+      },
+    ],
+    coverage: {
+      models_count: absent('No public model catalog endpoint found.'),
+      volume_usd: absent('No public volume endpoint found.'),
+      active_sellers: absent('No public seller endpoint found.'),
+      mcap: { status: 'observed', adapter: 'token', class: 'observed' },
+    },
+    token: { symbol: 'NES', coingeckoId: 'nesa' },
+  },
+  {
+    slug: 'oasis',
+    name: 'Oasis Protocol',
+    family: 'tee',
+    chain: 'oasis',
+    homepages: ['https://oasisprotocol.org'],
+    about: 'Confidential EVM and ROFL (Runtime Offchain Logic) TEE compute network secured by ROSE on Oasis Sapphire.',
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://oasisprotocol.org/',
+        probe: 'html',
+        evidence: 'Oasis Protocol (ROSE) is distinct from Distribute.ai (ex-Oasis.ai). No public OpenAI /v1/models catalog endpoint published.',
+        ownTimestamp: false,
+      },
+    ],
+    coverage: {
+      models_count: absent('Oasis Protocol provides confidential ROFL compute runtimes rather than a single public /v1/models LLM list.'),
+      volume_usd: absent('No public inference USD settlement volume endpoint found.'),
+      active_sellers: absent('No public inference seller count endpoint found.'),
+      mcap: { status: 'observed', adapter: 'token', class: 'observed' },
+    },
+    token: { symbol: 'ROSE', coingeckoId: 'oasis-network' },
+  },
+  {
+    slug: 'distributeai',
+    name: 'Distribute.ai (ex-Oasis.ai)',
+    family: 'compute',
+    chain: 'solana',
+    homepages: ['https://distribute.ai'],
+    about: 'Consumer GPU distributed inference network on Solana (formerly Oasis.ai), separate from Oasis Protocol ($ROSE).',
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://distribute.ai/',
+        probe: 'html',
+        evidence: 'Rebranded from oasis.ai to distribute.ai on Solana ($DIS); no unauthenticated public JSON inference stats API confirmed yet.',
+        ownTimestamp: false,
+      },
+    ],
+    coverage: {
+      models_count: unverified('No unauthenticated JSON model catalog confirmed on distribute.ai yet.', 'not-built'),
+      volume_usd: absent('No public USD settlement volume endpoint published.'),
+    },
+    token: { symbol: 'DIS' },
+  },
+  {
+    slug: 'solrouter',
+    name: 'SolRouter',
+    family: 'tee',
+    chain: 'solana',
+    homepages: ['https://solrouter.com'],
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://solrouter.com/',
+        probe: 'html',
+        evidence: 'Brand operates at solrouter.com (legacy solrouter.io returned HTTP 521); no unauthenticated JSON inference catalog confirmed yet.',
+        ownTimestamp: false,
+      },
+    ],
+    coverage: {
+      models_count: unverified('No unauthenticated JSON model catalog confirmed on solrouter.com yet.', 'not-built'),
+      volume_usd: absent('No public USD settlement volume endpoint published.'),
+    },
+    token: { symbol: 'ROUTER' },
+  },
+
+  // ─────────────────────────────────────── Subnet ───────────────────────────────────────
+  {
+    slug: 'chutes',
+    name: 'Chutes (SN64)',
+    family: 'subnet',
+    chain: 'bittensor',
+    homepages: ['https://chutes.ai'],
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://llm.chutes.ai/v1/models',
+        probe: 'json',
+        evidence:
+          'HTTP 200, 10 716 bytes, {object:"list",data:[{id:"google/gemma-4-31B-turbo-TEE",root:"nvidia/Gemma-4-31B-IT-NVFP4",price:{input:{tao:0.00052,usd:0.12},output:{tao:0.0016,usd:0.37}}}]}; 17 models, prices in BOTH usd and tao.',
+        ownTimestamp: false,
+        note: 'Dual-currency pricing makes cross-protocol comparison real, not nominal.',
+      },
+      {
+        adapterClass: 'market',
+        endpoint: 'https://api.chutes.ai/invocations/stats/llm',
+        probe: 'json',
+        evidence:
+          'HTTP 200, FastAPI OpenAPI supports ?start_date=YYYY-MM-DD (~112 KB for 7d): [{chute_id, name, date, total_requests, total_input_tokens, total_output_tokens, total_cached_tokens, average_tps, average_ttft}]. Covers both OpenRouter-routed and direct/uncensored TEE models.',
+        ownTimestamp: true,
+        note: 'Aggregated over the latest complete UTC day (date < today UTC) to avoid partial-day drops.',
+      },
+      {
+        adapterClass: 'market',
+        endpoint: 'https://api.chutes.ai/miner/scores',
+        probe: 'json',
+        evidence:
+          'HTTP 200, 3 658 bytes, {raw_values:{hotkey:{total_instances, instance_seconds, instance_compute_units}}, final_scores:{hotkey:score}}.',
+        ownTimestamp: false,
+        note: 'Scoring miner hotkeys with active instances.',
+      },
+      {
+        adapterClass: 'market',
+        endpoint: 'https://api.chutes.ai/users/growth',
+        probe: 'json',
+        evidence:
+          'HTTP 200, 48 355 bytes, [{date, daily_count, cumulative_count}] back to 2024-12-03.',
+        ownTimestamp: true,
+        note: 'Recorded as registered_users, never as active_buyers.',
+      },
+      {
+        adapterClass: 'subnet',
+        endpoint: 'https://api.taostats.io/api/v1/subnet/latest/v1',
+        probe: 'error',
+        evidence: 'HTTP 404 without an API key. taostats requires registration.',
+        ownTimestamp: false,
+        note: 'Subnet tier (stake, emissions, registrations) needs a taostats key.',
+      },
+    ],
+    coverage: {
+      models_count: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      price_in_per_1m: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      price_out_per_1m: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      tokens_total: {
+        status: 'derived',
+        adapter: 'market',
+        class: 'derived',
+        formula: 'sum(total_input_tokens + total_output_tokens) over latest complete UTC day from /invocations/stats/llm',
+      },
+      requests_count: {
+        status: 'derived',
+        adapter: 'market',
+        class: 'derived',
+        formula: 'sum(total_requests) over latest complete UTC day from /invocations/stats/llm',
+      },
+      active_sellers: { status: 'observed', adapter: 'market', class: 'observed' },
+      active_buyers: absent('Chutes publishes cumulative registered accounts (/users/growth), not distinct paying buyers.'),
+      volume_usd: absent('No public per-subnet USD settlement volume; token and request counts are not converted to USD.'),
+      staked_usd: unverified('Subnet stake requires a registered taostats API key.', 'key'),
+      mcap: { status: 'observed', adapter: 'token', class: 'observed' },
+    },
+    token: { symbol: 'SN64', coingeckoId: 'chutes', defillamaSlug: 'chutes' },
+    tvlAtProbeUsd: 46_074_213.52,
+    thirdPartyStats: ['https://taostats.io', 'https://status.chutes.ai'],
+  },
+  {
+    slug: 'targon',
+    name: 'Targon (SN4)',
+    family: 'subnet',
+    chain: 'bittensor',
+    homepages: ['https://targon.com', 'https://sybil.com'],
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://api.hub.sybil.com/v1/models',
+        probe: 'json',
+        evidence: 'HTTP 200 JSON model catalog on Manifold Sybil hub (74 models); legacy api.targon.com/v1/models retired (410 Gone).',
+        ownTimestamp: false,
+      },
+    ],
+    coverage: {
+      models_count: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      volume_usd: absent('No public volume endpoint has ever been published for this subnet.'),
+      mcap: { status: 'observed', adapter: 'token', class: 'observed' },
+    },
+    token: { symbol: 'SN4', coingeckoId: 'targon' },
+  },
+  {
+    slug: 'engy',
+    name: 'Engy (SN53)',
+    family: 'subnet',
+    chain: 'bittensor',
+    homepages: ['https://engy.ai'],
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://api.engy.ai/v1/models',
+        probe: 'json',
+        evidence:
+          'HTTP 200, 5 102 bytes, {object:"list", data:[{id:"deepseek-v4-flash-0731", owned_by:"engy", context_length:1048576, pricing:{prompt:"0.00000009", completion:"0.00000018"}}]}; 14 models with per-token USD prices.',
+        ownTimestamp: true,
+        note: 'Bittensor Subnet 53 verified inference API with TOPLOC activation proofs.',
+      },
+      {
+        adapterClass: 'market',
+        endpoint: 'https://engy.ai/usage',
+        probe: 'html',
+        evidence:
+          'HTTP 200 SSR HTML table "Tokens per UTC day by model, last 30 days" publishing exact completed UTC daily token totals per model (~140B tok/24h).',
+        ownTimestamp: true,
+      },
+    ],
+    coverage: {
+      models_count: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      price_in_per_1m: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      price_out_per_1m: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      tokens_24h: { status: 'observed', adapter: 'market', class: 'observed' },
+      tokens_total: { status: 'observed', adapter: 'market', class: 'observed' },
+      volume_usd: absent('No USD volume published; token counts are not USD.'),
+    },
+    token: { symbol: 'SN53' },
+  },
+  {
+    slug: 'bittensor-subnets',
+    name: 'Bittensor subnets (SN95/53/28)',
+    family: 'subnet',
+    chain: 'bittensor',
+    homepages: ['https://taostats.io', 'https://bittensor.com'],
+    sources: [
+      {
+        adapterClass: 'subnet',
+        endpoint: 'https://entrypoint-finney.opentensor.ai:443',
+        probe: 'json',
+        evidence:
+          'Keyless Bittensor Finney L1 Substrate JSON-RPC (SubnetInfoRuntimeApi_get_dynamic_info + get_subnet_info_v2) covering SN64, SN4, SN53, SN28, SN51, SN95.',
+        ownTimestamp: false,
+        note: 'One keyless L1 RPC batch covers dTAO TAO reserves, daily TAO emissions, and registered UIDs across tracked AI inference subnets.',
+      },
+    ],
+    coverage: {
+      staked_usd: {
+        status: 'derived',
+        adapter: 'subnet',
+        class: 'derived',
+        formula: 'staked_tao * price_usd(TAO)',
+      },
+      emissions: { status: 'observed', adapter: 'subnet', class: 'observed' },
+      active_sellers: { status: 'observed', adapter: 'subnet', class: 'observed' },
+      mcap: { status: 'observed', adapter: 'token', class: 'observed' },
+    },
+    token: { symbol: 'TAO', coingeckoId: 'bittensor', defillamaSlug: 'bittensor' },
+    tvlAtProbeUsd: null,
+    thirdPartyStats: ['https://taostats.io', 'https://subnet.info'],
+  },
+
+  // ─────────────────────────────────── Compute market ───────────────────────────────────
+  {
+    slug: 'akashml',
+    name: 'AkashML',
+    family: 'compute',
+    chain: 'cosmos',
+    homepages: ['https://akash.network', 'https://console.akash.network'],
+    sources: [
+      {
+        adapterClass: 'market',
+        endpoint: 'https://console-api.akash.network/v1/gpu',
+        probe: 'json',
+        evidence:
+          'HTTP 200, 1 951 bytes, {gpus:{total:{allocatable:418,allocated:3237},details:{nvidia:[{model:"a100",ram:"80Gi",interface:"SXM4",allocatable:200,allocated:3080},...]}}}. One adapter covers all GPU models.',
+        ownTimestamp: false,
+        note: 'Warning: allocated (3237) exceeds allocatable (418) in the published payload. That is a data quality signal to surface, not to smooth over.',
+      },
+      {
+        adapterClass: 'market',
+        endpoint: 'https://console-api.akash.network/v1/dashboard-data',
+        probe: 'json',
+        evidence:
+          'HTTP 200 JSON publishing dailyUUsdcSpent, totalUUsdSpent, activeLeaseCount, activeGPU, and activeProviderCount (/v1/network-capacity).',
+        ownTimestamp: true,
+        note: 'On-chain Akash compute lease settlement in USDC/AKT alongside OpenRouter AkashML inference catalog.',
+      },
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://openrouter.ai/provider/akashml',
+        probe: 'html',
+        evidence: 'HTTP 200, schema.org ItemList JSON-LD listing 12 live open models routed through AkashML on OpenRouter.',
+        ownTimestamp: false,
+        note: 'AkashML direct /v1/models requires Bearer auth; OpenRouter provider page exposes its public served model list.',
+      },
+    ],
+    coverage: {
+      volume_usd: { status: 'derived', adapter: 'market', class: 'derived', formula: 'totalUUsdSpent / 1e6 (lifetime) & dailyUUsdcSpent / 1e6 (24h)' },
+      active_sellers: { status: 'observed', adapter: 'market', class: 'observed' },
+      gpu_allocatable: { status: 'observed', adapter: 'market', class: 'observed' },
+      gpu_allocated: { status: 'observed', adapter: 'market', class: 'observed' },
+      models_count: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      tokens_24h_openrouter: { status: 'observed', adapter: 'market', class: 'observed' },
+      mcap: { status: 'observed', adapter: 'token', class: 'observed' },
+    },
+    token: { symbol: 'AKT', coingeckoId: 'akash-network' },
+  },
+  {
+    slug: 'ionet',
+    name: 'io.net',
+    family: 'compute',
+    chain: 'solana',
+    homepages: ['https://io.net', 'https://intelligence.io.solutions'],
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://api.intelligence.io.solutions/api/v1/models',
+        probe: 'json',
+        evidence:
+          'HTTP 200, 43 045 bytes, {object:"list", data:[{id:"Amazon-FMR/Ergo", input_token_price:9.8e-7, output_token_price:0.0000028746, avg_latency_ms_per_day, avg_throughput_per_day, supports_attestation}]}; 44 models.',
+        ownTimestamp: true,
+        note: 'IO Intelligence public OpenAI-compatible inference catalog with per-token USD pricing and daily latency/throughput telemetry.',
+      },
+      {
+        adapterClass: 'market',
+        endpoint: 'https://explorer.io.net/api/v1/stats',
+        probe: 'html',
+        evidence: 'HTTP 200, 5 504 bytes, but HTML app shell: /stats on the marketing site is not an API.',
+        ownTimestamp: false,
+      },
+    ],
+    coverage: {
+      models_count: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      price_in_per_1m: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      price_out_per_1m: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      gpu_allocatable: unverified('No machine-readable supply endpoint found; the documented API requires a key.', 'key'),
+      gpu_allocated: unverified('No machine-readable supply endpoint found; the documented API requires a key.', 'key'),
+      volume_usd: absent('No public volume endpoint.'),
+      mcap: { status: 'observed', adapter: 'token', class: 'observed' },
+    },
+    token: { symbol: 'IO', coingeckoId: 'io' },
+  },
+  {
+    slug: 'darkbloom',
+    name: 'Darkbloom',
+    family: 'compute',
+    chain: 'ethereum',
+    homepages: ['https://darkbloom.ai', 'https://darkbloom.dev'],
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://openrouter.ai/provider/darkbloom',
+        probe: 'html',
+        evidence: 'HTTP 200, schema.org ItemList JSON-LD listing 12 live models served by Darkbloom on OpenRouter.',
+        ownTimestamp: false,
+        note: 'Reflects OpenRouter-routed models served by Darkbloom Apple Silicon nodes.',
+      },
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://api.github.com/repos/fontom-ai/darkbloom-demand',
+        probe: 'json',
+        evidence:
+          'HTTP 200 GitHub repo metadata: the only public demand surface is a THIRD-PARTY repo, not the protocol.',
+        ownTimestamp: true,
+        note: 'Third-party hourly per-model demand. Attribution required; treat as class `claimed`.',
+      },
+    ],
+    coverage: {
+      models_count: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      tokens_24h_openrouter: { status: 'observed', adapter: 'market', class: 'observed' },
+      volume_usd: absent('Only OpenRouter channel token counts and third-party hourly demand, no USD.'),
+    },
+    thirdPartyStats: ['https://github.com/fontom-ai/darkbloom-demand'],
+  },
+  {
+    slug: 'dolphin',
+    name: 'Dolphin AI (dphn.ai)',
+    family: 'compute',
+    chain: 'base',
+    homepages: ['https://dphn.ai', 'https://datagen.dphn.ai'],
+    sources: [
+      {
+        adapterClass: 'market',
+        endpoint: 'https://api.dphn.ai/metrics/network/stats',
+        probe: 'json',
+        evidence:
+          'HTTP 200, ~159 KB, own generated_at timestamp: {generated_at, live:{workers, gpus, slots, in_use_slots, gpu_types, models:[{worker_type, model, workers}]}, throughput:{tokens_per_second_5m, tokens_per_second_60m}, totals:{units, input_units, output_units, requests, pod, contributors}, daily[90], users_daily[90], usage_daily[215]}.',
+        ownTimestamp: true,
+        note: 'Totals include historical batch/datagen prefill spikes (input:output ratios > 250:1 in Nov 2026); high daily skew is flagged as a data-quality violation.',
+      },
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://dphn.ai/',
+        probe: 'html',
+        evidence: 'HTTP 200, 10 811 bytes shell behind Cloudflare; telemetry lives at api.dphn.ai/metrics/network/stats.',
+        ownTimestamp: false,
+      },
+    ],
+    coverage: {
+      models_count: { status: 'observed', adapter: 'market', class: 'observed' },
+      tokens_total: {
+        status: 'derived',
+        adapter: 'market',
+        class: 'derived',
+        formula: 'totals.input_units + totals.output_units (lifetime) from /metrics/network/stats',
+      },
+      requests_count: { status: 'observed', adapter: 'market', class: 'observed' },
+      gpu_allocatable: { status: 'observed', adapter: 'market', class: 'observed' },
+      active_sellers: absent('Dolphin publishes live worker instances and contributor wallet counts, not verified independent inference sellers.'),
+      volume_usd: absent('No USD settlement volume published; token units are never converted to USD.'),
+      mcap: absent('No token resolved on CoinGecko; "dolphin/pod" is an unrelated asset.'),
+    },
+    token: { symbol: 'POD' },
+  },
+
+  // ────────────────────────────────── Standalone / other ──────────────────────────────────
+  {
+    slug: 'morpheus',
+    name: 'Morpheus',
+    family: 'standalone',
+    chain: 'multi',
+    homepages: ['https://mor.org'],
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://api.mor.org/api/v1/models',
+        probe: 'json',
+        evidence:
+          'HTTP 200, 43 762 bytes, {object:"list",data:[{id:"Abliterated Large Flash",blockchainID:"0x3b5956...",created:1792958593,tags:["LLM","Size:M"]}]}; 241 models with on-chain model IDs.',
+        ownTimestamp: true,
+        note: 'blockchainID is the closest thing to a stable cross-protocol model id seen so far.',
+      },
+    ],
+    coverage: {
+      models_count: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      volume_usd: absent('No public volume endpoint; the router reports per-model routing only.'),
+      active_sellers: absent('Provider list is not public via API.'),
+      price_in_per_1m: absent('Catalog exposes model ids, not prices.'),
+      mcap: { status: 'observed', adapter: 'token', class: 'observed' },
+    },
+    token: { symbol: 'MOR', coingeckoId: 'morpheusai', defillamaSlug: 'morpheusai' },
+    tvlAtProbeUsd: 11_860_997.35,
+  },
+  {
+    slug: 'zerog',
+    name: '0G / Private Computer',
+    family: 'standalone',
+    chain: 'zerog',
+    homepages: ['https://0g.ai', 'https://pc.0g.ai'],
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://router-api.0g.ai/v1/models',
+        probe: 'json',
+        evidence:
+          'HTTP 200, 269 383 bytes, {object:"list", data:[{id:"0gm-1.0", pricing_usd:{prompt:"0.00000008", completion:"0.00000048"}, tee_attested:true, tee_type:"TDX", provider_count:2}]}; 160 models.',
+        ownTimestamp: true,
+        note: 'Unified 0G Private Computer / Compute router exposing USD per-token prices and TDX TEE attestation flags.',
+      },
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://pc.0g.ai/stats',
+        probe: 'html',
+        evidence: 'HTTP 200, 951 865 bytes client-rendered page containing timestamps; no public JSON stats endpoint.',
+        ownTimestamp: true,
+      },
+    ],
+    coverage: {
+      models_count: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      price_in_per_1m: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      price_out_per_1m: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      tokens_total: { status: 'observed', adapter: 'market', class: 'observed' },
+      tokens_24h: { status: 'observed', adapter: 'market', class: 'observed' },
+      requests_count: { status: 'observed', adapter: 'market', class: 'observed' },
+      active_buyers: { status: 'observed', adapter: 'market', class: 'observed' },
+      volume_usd: absent('No public JSON USD settlement volume endpoint confirmed yet; router-api.0g.ai publishes token and request telemetry.'),
+      mcap: { status: 'observed', adapter: 'token', class: 'observed' },
+    },
+    token: { symbol: '0G', coingeckoId: 'zero-gravity' },
+  },
+  {
+    slug: 'warden',
+    name: 'Warden Protocol',
+    family: 'standalone',
+    chain: 'cosmos',
+    homepages: ['https://wardenprotocol.org', 'https://tokens.wardenprotocol.org'],
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://tokens.wardenprotocol.org/',
+        probe: 'html',
+        evidence: 'HTTP 200, 5 040 bytes; the token terminal with MCP + llms.txt is the real surface.',
+        ownTimestamp: false,
+      },
+    ],
+    coverage: {
+      models_count: absent('Warden is an agent/chain stack; no inference model catalog.'),
+      volume_usd: absent('No inference volume published.'),
+      mcap: { status: 'observed', adapter: 'token', class: 'observed' },
+    },
+    token: { symbol: 'WARD', coingeckoId: 'warden-2' },
+  },
+  {
+    slug: 'liquidinference',
+    name: 'Liquid Inference',
+    family: 'standalone',
+    chain: 'offchain',
+    homepages: ['https://liquidinference.xyz'],
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://liquidinference.xyz/',
+        probe: 'html',
+        evidence: 'HTTP 200, 231 302 bytes shell. No API discovered.',
+        ownTimestamp: false,
+      },
+    ],
+    coverage: {
+      models_count: absent('Young project; no public API found.'),
+      volume_usd: absent('Auction is on-chain per job; no public aggregate endpoint.'),
+    },
+  },
+  {
+    slug: 'openserv',
+    name: 'OpenServ',
+    family: 'standalone',
+    chain: 'ethereum',
+    homepages: ['https://openserv.ai'],
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://openserv.ai/',
+        probe: 'html',
+        evidence: 'HTTP 200, 869 761 bytes marketing shell with embedded timestamps.',
+        ownTimestamp: true,
+      },
+    ],
+    coverage: {
+      models_count: absent('Platform for agents, not a model catalog endpoint.'),
+      volume_usd: absent('No public inference volume.'),
+      mcap: { status: 'observed', adapter: 'token', class: 'observed' },
+    },
+    token: { symbol: 'SERV', coingeckoId: 'openserv' },
+  },
+  {
+    slug: 'blockrun',
+    name: 'BlockRun',
+    family: 'standalone',
+    chain: 'base',
+    homepages: ['https://blockrun.ai'],
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://api.blockrun.ai/v1/models',
+        probe: 'json',
+        evidence:
+          'HTTP 200, 82 760 bytes, {object:"list", data:[{id:"openai/gpt-6.3-astra", pricing:{input:8, output:40, unit:"million_tokens"}}]}; 123 models with USD per-1M token list prices.',
+        ownTimestamp: true,
+        note: 'Also publishes /.well-known/x402 discovery manifest and /live dashboard.',
+      },
+      {
+        adapterClass: 'market',
+        endpoint: 'https://blockrun.ai/api/stats',
+        probe: 'json',
+        evidence: 'HTTP 200 JSON {totalTx, tx24h, tx24hExact, volumeUsd, updatedAt} reporting cumulative x402 USDC inference settlement volume and 24h tx count.',
+        ownTimestamp: true,
+      },
+    ],
+    coverage: {
+      models_count: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      price_in_per_1m: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      price_out_per_1m: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      volume_usd: { status: 'observed', adapter: 'market', class: 'observed' },
+      requests_count: { status: 'observed', adapter: 'market', class: 'observed' },
+    },
+    thirdPartyStats: ['https://blockrun.ai/live', 'https://agentmoneybench.com'],
+  },
+  // ─────────────────── Landscape expansion (2026-12-29 verified probes) ───────────────────
+  {
+    slug: 'x402engine',
+    name: 'x402engine',
+    family: 'router',
+    chain: 'base',
+    homepages: ['https://x402engine.app'],
+    about: 'HTTP 402 pay-per-call gateway relaying 80+ LLMs and tool APIs settled in USDC on Base and Solana without API keys.',
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://x402engine.app/.well-known/x402',
+        probe: 'json',
+        evidence:
+          'HTTP 200, ~1 014 KB, {name:"x402engine", version:"3.0.0", x402Version:2, categories:{compute:[{id:"llm-gpt-4o", name:"GPT-4o", price:"$0.018586", endpoint:"https://x402engine.app/api/llm/gpt-4o"}, ...]}}.',
+        ownTimestamp: false,
+        note: 'Per-request USDC pricing rather than per-1M token pricing; listed models are observed without converting units.',
+      },
+    ],
+    coverage: {
+      models_count: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      price_in_per_1m: absent('Publishes fixed per-call USDC prices in /.well-known/x402 rather than per-1M token list prices.'),
+      volume_usd: absent('No public settlement volume endpoint published.'),
+      active_sellers: absent('Single-company relay gateway; no independent seller marketplace.'),
+    },
+  },
+  {
+    slug: 'inferencenet',
+    name: 'Inference',
+    family: 'router',
+    chain: 'solana',
+    homepages: ['https://inference.net'],
+    about: 'Developer inference gateway offering discounted open and frontier models with OpenAI-compatible and x402 billing paths.',
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://api.inference.net/v1/models',
+        probe: 'json',
+        evidence:
+          'HTTP 200, 32 566 bytes, {object:"list", data:[{id:"ergo-1.0", context_length:1048576, pricing:{prompt:"0.000000900000", completion:"0.000002100000"}}]}; 77 models.',
+        ownTimestamp: false,
+        note: 'Per-token string pricing normalised cleanly to USD per 1M tokens.',
+      },
+      {
+        adapterClass: 'market',
+        endpoint: 'https://openrouter.ai/provider/inference-net',
+        probe: 'html',
+        evidence: 'HTTP 200 OpenRouter provider page publishing daily per-model token totals (~860B tok/24h on OpenRouter channel).',
+        ownTimestamp: true,
+      },
+    ],
+    coverage: {
+      models_count: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      price_in_per_1m: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      price_out_per_1m: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      tokens_24h_openrouter: { status: 'observed', adapter: 'market', class: 'observed' },
+      volume_usd: absent('No public USD settlement volume endpoint published.'),
+      active_sellers: absent('Operated as a single gateway relay rather than an open seller market.'),
+    },
+  },
+  {
+    slug: 'metaplex-x402',
+    name: 'Metaplex x402',
+    family: 'standalone',
+    chain: 'solana',
+    homepages: ['https://www.metaplex.com'],
+    about: 'Solana-native HTTP 402 pay-per-request gateway for LLM inference and Solana RPC calls settled in USDC.',
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://www.metaplex.com/',
+        probe: 'html',
+        evidence: 'HTTP 200 HTML shell; no unauthenticated public JSON model catalog endpoint confirmed yet.',
+        ownTimestamp: false,
+      },
+    ],
+    coverage: {
+      models_count: unverified('No unauthenticated JSON model catalog endpoint identified yet.', 'not-built'),
+      volume_usd: absent('No public inference volume endpoint published.'),
+      active_sellers: absent('Single-operator gateway on Solana.'),
+    },
+  },
+  {
+    slug: 'bankr',
+    name: 'Bankr',
+    family: 'router',
+    chain: 'base',
+    homepages: ['https://bankr.bot', 'https://docs.bankr.bot'],
+    about: 'Crypto-native agent platform and LLM gateway funding multi-provider inference via token trading fees.',
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://docs.bankr.bot/docs/llm-gateway/models.md',
+        probe: 'html',
+        evidence: 'HTTP 200 first-party markdown catalog listing 89 active supported models; direct https://llm.bankr.bot/v1/models requires an API key (HTTP 401).',
+        ownTimestamp: false,
+        note: 'Recorded as dataClass `claimed` from official docs until /v1/models is readable without auth.',
+      },
+    ],
+    coverage: {
+      models_count: { status: 'observed', adapter: 'catalog', class: 'claimed' },
+      price_in_per_1m: unverified('https://llm.bankr.bot/v1/models returns HTTP 401 without an API key.', 'key'),
+      volume_usd: absent('No public inference settlement volume endpoint published.'),
+      active_sellers: absent('Single-operator gateway relaying upstream labs.'),
+    },
+    token: { symbol: 'BNKR' },
+  },
+  {
+    slug: 'asale',
+    name: 'Asale',
+    family: 'router',
+    chain: 'multi',
+    homepages: ['https://asale.ai'],
+    about: 'Peer-to-peer market for real users’ idle AI coding and chat subscription quotas, verified per lane before resale.',
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://gw.asale.ai/v1/models',
+        probe: 'key-required',
+        evidence: 'HTTP 401 Unauthorized without an API key; https://asale.ai/ returns HTTP 200 HTML.',
+        ownTimestamp: false,
+      },
+    ],
+    coverage: {
+      models_count: unverified('https://gw.asale.ai/v1/models returns HTTP 401 without an API key.', 'key'),
+      volume_usd: absent('No public settlement volume endpoint discovered yet.'),
+      active_sellers: unverified('Seller/lane counts are not exposed on an unauthenticated JSON endpoint yet.', 'key'),
+    },
+  },
+  {
+    slug: 'usepod',
+    name: 'UsePod',
+    family: 'router',
+    chain: 'solana',
+    homepages: ['https://usepod.ai'],
+    about: 'Open inference marketplace where independent operators resell spare API keys or serve models on GPUs behind an OpenAI/Anthropic gateway.',
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://api.usepod.ai/v1/models',
+        probe: 'key-required',
+        evidence: 'HTTP 401 Unauthorized without an API key; https://usepod.ai/ returns HTTP 200 HTML.',
+        ownTimestamp: false,
+      },
+    ],
+    coverage: {
+      models_count: unverified('https://api.usepod.ai/v1/models returns HTTP 401 without an API key.', 'key'),
+      volume_usd: absent('No public volume endpoint published yet.'),
+      active_sellers: unverified('Operator counts require authenticated gateway access or an undocumented endpoint.', 'key'),
+    },
+  },
+  {
+    slug: 'pearl',
+    name: 'Pearl Research',
+    family: 'compute',
+    chain: 'pearl',
+    homepages: ['https://pearlresearch.ai', 'https://explorer.pearlresearch.ai'],
+    about: 'GPU compute and model serving infrastructure whose hardware also mines PRL and operates verified supply nodes.',
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://openrouter.ai/provider/pearl-research',
+        probe: 'html',
+        evidence: 'HTTP 200, schema.org ItemList JSON-LD listing 8 live models served by Pearl Research on OpenRouter.',
+        ownTimestamp: false,
+        note: 'Direct inference.pearlresearch.ai/v1/models requires authentication; OpenRouter provider page publishes the active served catalog and daily channel tokens.',
+      },
+    ],
+    coverage: {
+      models_count: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      tokens_24h_openrouter: { status: 'observed', adapter: 'market', class: 'observed' },
+      volume_usd: absent('No public USD inference settlement volume published.'),
+      active_sellers: absent('Single research/mining cloud operator rather than an open multi-seller orderbook.'),
+    },
+    token: { symbol: 'PEARL' },
+    thirdPartyStats: ['https://www.pearltrack.io', 'https://prlscan.com'],
+  },
+  {
+    slug: 'ambient',
+    name: 'Ambient',
+    family: 'compute',
+    chain: 'solana',
+    homepages: ['https://ambient.xyz'],
+    about: 'Decentralized verified-inference L1 and GPU miner network currently running open models on testnet with an OpenAI-compatible API.',
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://api.ambient.xyz/v1/models',
+        probe: 'json',
+        evidence:
+          'HTTP 200, 4 916 bytes, {object:"list", data:[{id:"qwen/qwen3.6-35b-a3b", owned_by:"ambient", quantization:"fp8", context_length:262144, pricing:{input:0.1, output:0.88}}]}; 5 models.',
+        ownTimestamp: true,
+      },
+      {
+        adapterClass: 'market',
+        endpoint: 'https://openrouter.ai/provider/ambient',
+        probe: 'html',
+        evidence: 'HTTP 200 OpenRouter provider page publishing daily per-model token totals on OpenRouter channel.',
+        ownTimestamp: true,
+      },
+    ],
+    coverage: {
+      models_count: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      price_in_per_1m: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      price_out_per_1m: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      tokens_24h_openrouter: { status: 'observed', adapter: 'market', class: 'observed' },
+      volume_usd: absent('Testnet miner network; no public USD settlement volume endpoint published.'),
+      active_sellers: unverified('Testnet miner counts are not exposed on /v1/models.', 'not-built'),
+    },
+  },
+  // ─────────────── Ecosystem expansion (2026-12-29 verified live probes) ───────────────
+  {
+    slug: 'arcium-blackthorn',
+    name: 'Arcium Blackthorn',
+    family: 'tee',
+    chain: 'solana',
+    homepages: ['https://www.arcium.com/blackthorn', 'https://docs.arcium.com/blackthorn'],
+    about: 'Confidential AI inference stack combining Arcium MPC key splitting on Solana with NVIDIA Hopper/Blackwell Confidential Computing (Sealed & CVM modes).',
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://docs.arcium.com/blackthorn/models.md',
+        probe: 'html',
+        evidence:
+          'HTTP 200 official first-party markdown reference listing Sealed mode (qwen4-35b-a3b-bllm on H100 NVL) and CVM mode (deepseek-ai/DeepSeek-V4.1-Flash-1214 on 8x B300); hosted API base https://bt-api.arcium.com/v1.',
+        ownTimestamp: false,
+        note: 'Documented model catalog recorded as class `claimed` until bt-api.arcium.com/v1/models exposes unauthenticated JSON.',
+      },
+    ],
+    coverage: {
+      models_count: { status: 'observed', adapter: 'catalog', class: 'claimed' },
+      volume_usd: absent('No public USD inference settlement volume endpoint published.'),
+      tokens_total: unverified('No unauthenticated public JSON token-volume endpoint discovered yet.', 'not-built'),
+      active_sellers: absent('Operated on attested H100/B300 confidential GPU clusters with Arcium MPC key nodes.'),
+      mcap: { status: 'observed', adapter: 'token', class: 'observed' },
+    },
+    token: { symbol: 'ARX', coingeckoId: 'arcium' },
+    links: { docs: 'https://docs.arcium.com/blackthorn' },
+  },
+  {
+    slug: 'primeintellect',
+    name: 'Prime Intellect',
+    family: 'compute',
+    chain: 'offchain',
+    homepages: ['https://www.primeintellect.ai'],
+    about: 'Open decentralized compute and RL inference stack serving 130+ hosted and open-weight models via an OpenAI-compatible API.',
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://api.pinference.ai/api/v1/models',
+        probe: 'json',
+        evidence:
+          'HTTP 200, 83 513 bytes, {object:"list", data:[{id:"PrimeIntellect/INTELLECT-4", quantization:"mxfp8", context_length:1048576, pricing:{input_usd_per_mtok:0.1, output_usd_per_mtok:0.4}}]}; 132 models.',
+        ownTimestamp: true,
+      },
+    ],
+    coverage: {
+      models_count: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      price_in_per_1m: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      price_out_per_1m: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      tokens_24h_openrouter: { status: 'observed', adapter: 'market', class: 'observed' },
+      volume_usd: absent('No public USD inference settlement volume endpoint published.'),
+      active_sellers: unverified('Compute provider counts are not exposed on /api/v1/models.', 'not-built'),
+    },
+  },
+  {
+    slug: 'hyperbolic',
+    name: 'Hyperbolic',
+    family: 'compute',
+    chain: 'base',
+    homepages: ['https://hyperbolic.ai'],
+    about: 'Open-access AI cloud and decentralized GPU marketplace providing serverless OpenAI-compatible LLM inference and on-demand GPU rentals.',
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://openrouter.ai/provider/hyperbolic',
+        probe: 'html',
+        evidence:
+          'HTTP 200, schema.org ItemList JSON-LD listing active models served via OpenRouter; direct https://api.hyperbolic.ai/inference/v1/models returns HTTP 401 without an API key.',
+        ownTimestamp: false,
+      },
+    ],
+    coverage: {
+      models_count: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      tokens_24h_openrouter: { status: 'observed', adapter: 'market', class: 'observed' },
+      price_in_per_1m: unverified('Direct https://api.hyperbolic.ai/inference/v1/models requires an API key.', 'key'),
+      volume_usd: absent('No public inference settlement volume endpoint published.'),
+    },
+  },
+  {
+    slug: 'parasail',
+    name: 'Parasail (Web2 Benchmark)',
+    family: 'compute',
+    chain: 'offchain',
+    web2Benchmark: true,
+    homepages: ['https://parasail.io'],
+    about: 'Managed Web2 GPU inference cloud (parasail.io — distinct from parasail.network DePIN restaking). Tracked as a Web2 price/throughput benchmark and excluded from decentralized totals.',
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://openrouter.ai/provider/parasail',
+        probe: 'html',
+        evidence: 'HTTP 200, schema.org ItemList JSON-LD listing 30 live models served by parasail.io on OpenRouter.',
+        ownTimestamp: false,
+      },
+    ],
+    coverage: {
+      models_count: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      tokens_24h_openrouter: { status: 'observed', adapter: 'market', class: 'observed' },
+      volume_usd: absent('Web2 managed GPU cloud; excluded from decentralized settlement sums.'),
+      active_sellers: absent('Single managed Web2 cloud operator, not a decentralized seller network.'),
+    },
+  },
+  {
+    slug: 'nosana',
+    name: 'Nosana',
+    family: 'compute',
+    chain: 'solana',
+    homepages: ['https://nosana.com'],
+    about: 'Solana-based decentralized GPU compute grid for AI inference workloads and containerised model hosting.',
+    sources: [
+      {
+        adapterClass: 'market',
+        endpoint: 'https://api.nosana.com/api/stats',
+        probe: 'json',
+        evidence:
+          'HTTP 200 JSON {date, usdValueStaked, nosStaked, stakers, price, marketCap}; paired with api.nosana.com/api/markets/ and dashboard.k8s.prd.nos.ci/api/jobs (~48.6M total jobs).',
+        ownTimestamp: true,
+      },
+    ],
+    coverage: {
+      stakers_count: { status: 'observed', adapter: 'market', class: 'observed' },
+      staked_usd: { status: 'observed', adapter: 'market', class: 'observed' },
+      requests_count: { status: 'observed', adapter: 'market', class: 'observed' },
+      models_count: absent('Nosana executes tenant container jobs rather than a fixed hosted LLM catalog.'),
+      volume_usd: absent('Public stats endpoint reports NOS token trading volume, not inference job settlement USD.'),
+      mcap: { status: 'observed', adapter: 'token', class: 'observed' },
+    },
+    token: { symbol: 'NOS', coingeckoId: 'nosana' },
+  },
+  {
+    slug: 'gonka',
+    name: 'Gonka',
+    family: 'compute',
+    chain: 'cosmos',
+    homepages: ['https://gonka.ai', 'https://gonkarouter.io'],
+    about: 'Decentralized AI compute network pooling independent GPU hosts behind an OpenAI-compatible inference gateway.',
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://api.gonkarouter.io/v1/models',
+        probe: 'key-required',
+        evidence: 'HTTP 401 Unauthorized without Authorization/x-api-key header; homepage https://gonka.ai/ returns HTTP 200 HTML.',
+        ownTimestamp: false,
+      },
+    ],
+    coverage: {
+      models_count: unverified('https://api.gonkarouter.io/v1/models returns HTTP 401 without an API key.', 'key'),
+      volume_usd: absent('No public inference settlement volume endpoint published.'),
+      mcap: { status: 'observed', adapter: 'token', class: 'observed' },
+    },
+    token: { symbol: 'GNK', coingeckoId: 'gonka' },
+  },
+  {
+    slug: 'livepeer',
+    name: 'Livepeer AI',
+    family: 'compute',
+    chain: 'arbitrum',
+    homepages: ['https://livepeer.org', 'https://explorer.livepeer.org'],
+    about: 'Open decentralized GPU orchestrator network on Arbitrum for real-time AI video, image, audio, and LLM inference.',
+    sources: [
+      {
+        adapterClass: 'market',
+        endpoint: 'https://api.llama.fi/summary/fees/livepeer',
+        probe: 'json',
+        evidence: 'HTTP 200 DeFiLlama fees summary tracking Livepeer orchestrator winning-ticket redemptions on Arbitrum One.',
+        ownTimestamp: true,
+      },
+    ],
+    coverage: {
+      models_count: absent('Livepeer orchestrators serve multi-modal AI pipelines rather than a single /v1/models LLM list.'),
+      fees_usd: { status: 'observed', adapter: 'market', class: 'observed' },
+      volume_usd: absent('Protocol publishes orchestrator ETH ticket fees (fees_usd), not per-request inference USD breakdown.'),
+      mcap: { status: 'observed', adapter: 'token', class: 'observed' },
+    },
+    token: { symbol: 'LPT', coingeckoId: 'livepeer' },
+  },
+  {
+    slug: 'aethir',
+    name: 'Aethir',
+    family: 'compute',
+    chain: 'arbitrum',
+    homepages: ['https://aethir.com'],
+    about: 'Decentralized enterprise GPU cloud aggregating H100/H200 clusters on Arbitrum for AI inference and cloud rendering.',
+    sources: [
+      {
+        adapterClass: 'market',
+        endpoint: 'https://api.llama.fi/summary/fees/aethir',
+        probe: 'json',
+        evidence: 'HTTP 200 DeFiLlama fees summary tracking Aethir protocol compute fees.',
+        ownTimestamp: true,
+      },
+    ],
+    coverage: {
+      models_count: absent('Enterprise GPU cloud capacity; tenants deploy custom inference workloads.'),
+      fees_usd: { status: 'observed', adapter: 'market', class: 'observed' },
+      volume_usd: unverified('No unauthenticated first-party JSON compute revenue endpoint found; DeFiLlama fees tracked separately.', 'not-built'),
+      mcap: { status: 'observed', adapter: 'token', class: 'observed' },
+    },
+    token: { symbol: 'ATH', coingeckoId: 'aethir' },
+  },
+  {
+    slug: 'ritual',
+    name: 'Ritual',
+    family: 'standalone',
+    chain: 'ethereum',
+    homepages: ['https://ritual.net'],
+    about: 'Decentralized verifiable AI execution layer and Infernet node network connecting smart contracts to off-chain model inference.',
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://ritual.net/',
+        probe: 'html',
+        evidence: 'HTTP 200 HTML; Infernet runs verifiable node jobs rather than a public REST /v1/models catalog.',
+        ownTimestamp: false,
+      },
+    ],
+    coverage: {
+      models_count: absent('Infernet nodes execute arbitrary verifiable AI containers rather than a fixed REST model list.'),
+      volume_usd: absent('No public USD inference settlement volume endpoint published.'),
+    },
+  },
+  {
+    slug: 'gaianet',
+    name: 'GaiaNet',
+    family: 'standalone',
+    chain: 'ethereum',
+    homepages: ['https://www.gaianet.ai'],
+    about: 'Decentralized network of edge AI inference and RAG knowledge nodes exposing per-node OpenAI-compatible endpoints.',
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://api.gaianet.ai/api/v1/network/nodes/',
+        probe: 'json',
+        evidence: 'HTTP 200 JSON directory listing live online GaiaNet edge nodes with served model_name and geolocation.',
+        ownTimestamp: false,
+      },
+    ],
+    coverage: {
+      models_count: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      volume_usd: absent('No public aggregate USD volume endpoint published.'),
+    },
+    token: { symbol: 'GAIA' },
+  },
+  {
+    slug: 'mira',
+    name: 'Mira Network',
+    family: 'tee',
+    chain: 'base',
+    homepages: ['https://mira.network'],
+    about: 'Decentralized AI verification network running multi-model consensus checks to verify inference outputs cryptographically.',
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://api.mira.network/v1/models',
+        probe: 'json',
+        evidence: 'HTTP 200 JSON {object:"list", data:[{id:"claude-haiku-4.5"}, {id:"gpt-5.2"}, {id:"gpt-4o-mini"}, {id:"gemini-3-flash"}, {id:"deepseek-v3.2"}]}; 5 models.',
+        ownTimestamp: false,
+      },
+    ],
+    coverage: {
+      models_count: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      volume_usd: absent('No public USD inference settlement volume endpoint published.'),
+    },
+    token: { symbol: 'MIRA' },
+  },
+  {
+    slug: 'atoma',
+    name: 'Atoma Network',
+    family: 'tee',
+    chain: 'sui',
+    homepages: ['https://atoma.network'],
+    about: 'Confidential decentralized AI inference network on Sui using Trusted Execution Environments (TEEs) and Rust/CUDA node operators.',
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://atoma.network/',
+        probe: 'html',
+        evidence: 'HTTP 200 HTML; api.atoma.network/v1/models unreachable at probe time.',
+        ownTimestamp: false,
+      },
+    ],
+    coverage: {
+      models_count: unverified('https://api.atoma.network/v1/models was unreachable on probe.', 'origin-down'),
+      volume_usd: absent('No public USD settlement volume endpoint published.'),
+    },
+  },
+  {
+    slug: 'cortensor',
+    name: 'Cortensor',
+    family: 'compute',
+    chain: 'ethereum',
+    homepages: ['https://www.cortensor.network'],
+    about: 'Decentralized Proof-of-Inference network routing open-source LLM requests across community GPU nodes with redundant validation.',
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://www.cortensor.network/',
+        probe: 'html',
+        evidence: 'HTTP 200 HTML; node inference telemetry is not exposed as an unauthenticated JSON REST catalog yet.',
+        ownTimestamp: false,
+      },
+    ],
+    coverage: {
+      models_count: unverified('No unauthenticated JSON model catalog endpoint confirmed yet.', 'not-built'),
+      volume_usd: absent('No public USD settlement volume endpoint published.'),
+      mcap: { status: 'observed', adapter: 'token', class: 'observed' },
+    },
+    token: { symbol: 'COR', coingeckoId: 'cortensor' },
+  },
+  // ─────────────── 2026 Verified New Entrants (P0/P1 Radar) ───────────────
+  {
+    slug: 'lium',
+    name: 'Lium (SN51)',
+    family: 'subnet',
+    chain: 'bittensor',
+    homepages: ['https://lium.io'],
+    about: 'Bittensor Subnet 51 decentralized bare-metal GPU compute and inference rental marketplace.',
+    sources: [
+      {
+        adapterClass: 'market',
+        endpoint: 'https://lium.io/pricing.json',
+        probe: 'json',
+        evidence: 'HTTP 200 JSON {generated_at, fleet:{listed_gpus, rented_gpus, available_nodes}, models:[...]} listing 3,400+ GPUs across 300+ nodes.',
+        ownTimestamp: true,
+      },
+    ],
+    coverage: {
+      gpu_allocatable: { status: 'observed', adapter: 'market', class: 'observed' },
+      gpu_allocated: { status: 'observed', adapter: 'market', class: 'observed' },
+      active_sellers: { status: 'observed', adapter: 'market', class: 'observed' },
+      volume_usd: absent('Publishes GPU rental fleet capacity and hourly prices, not aggregate USD settlement volume.'),
+    },
+    token: { symbol: 'SN51' },
+  },
+  {
+    slug: 'saygm',
+    name: 'SayGM (SN28)',
+    family: 'subnet',
+    chain: 'bittensor',
+    homepages: ['https://saygm.com'],
+    about: 'Bittensor Subnet 28 confidential TEE and open-weight model inference network with transparent per-million-token pricing.',
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://api.saygm.com/v1/models',
+        probe: 'json',
+        evidence: 'HTTP 200 JSON exposing 75 models with nanodollar pricing (pricing.dimensions.input_per_mtok_ndollars / 1e9) and confidential TEE flags.',
+        ownTimestamp: false,
+      },
+    ],
+    coverage: {
+      models_count: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      price_in_per_1m: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      price_out_per_1m: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      volume_usd: absent('No public USD settlement volume endpoint published.'),
+    },
+    token: { symbol: 'SN28' },
+  },
+  {
+    slug: 'tinfoil',
+    name: 'Tinfoil',
+    family: 'tee',
+    chain: 'offchain',
+    homepages: ['https://tinfoil.sh'],
+    about: 'Verifiable confidential AI inference platform running open models inside hardware-attested NVIDIA H100/H200 TEE enclaves.',
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://inference.tinfoil.sh/v1/models',
+        probe: 'json',
+        evidence: 'HTTP 200 OpenAI-compatible catalog of 22 enclave-attested models.',
+        ownTimestamp: false,
+      },
+      {
+        adapterClass: 'market',
+        endpoint: 'https://openrouter.ai/provider/tinfoil',
+        probe: 'html',
+        evidence: 'HTTP 200 OpenRouter provider page publishing daily per-model token totals (~16B tok/24h on OpenRouter channel).',
+        ownTimestamp: true,
+      },
+    ],
+    coverage: {
+      models_count: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      tokens_24h_openrouter: { status: 'observed', adapter: 'market', class: 'observed' },
+      volume_usd: absent('No public USD settlement volume endpoint published.'),
+      active_sellers: absent('Single attested TEE cloud operator.'),
+    },
+  },
+  {
+    slug: 'confidential-ai',
+    name: 'Confidential AI',
+    family: 'tee',
+    chain: 'offchain',
+    homepages: ['https://openrouter.ai/provider/confidential-ai'],
+    about: 'Hardware-attested TEE confidential inference provider serving open-weight frontier models over OpenRouter.',
+    sources: [
+      {
+        adapterClass: 'market',
+        endpoint: 'https://openrouter.ai/provider/confidential-ai',
+        probe: 'html',
+        evidence: 'HTTP 200 OpenRouter provider page publishing live model list and daily token totals (~54.5B tok/24h).',
+        ownTimestamp: true,
+      },
+    ],
+    coverage: {
+      models_count: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      tokens_24h_openrouter: { status: 'observed', adapter: 'market', class: 'observed' },
+      volume_usd: absent('No public USD settlement volume endpoint published.'),
+      active_sellers: absent('Single TEE cloud operator.'),
+    },
+  },
+  {
+    slug: 'libertai',
+    name: 'LibertAI',
+    family: 'tee',
+    chain: 'base',
+    homepages: ['https://libertai.io'],
+    about: 'Decentralized private AI inference built on Aleph Cloud confidential compute nodes with LTAI token economics on Base.',
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://api.libertai.io/v1/models',
+        probe: 'json',
+        evidence: 'HTTP 200 JSON OpenAI-compatible catalog listing 15 active private inference models.',
+        ownTimestamp: false,
+      },
+    ],
+    coverage: {
+      models_count: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      volume_usd: absent('No public USD inference settlement volume endpoint published.'),
+      mcap: { status: 'observed', adapter: 'token', class: 'observed' },
+    },
+    token: { symbol: 'LTAI', coingeckoId: 'libertai' },
+  },
+  {
+    slug: 'nanogpt',
+    name: 'NanoGPT',
+    family: 'router',
+    chain: 'multi',
+    homepages: ['https://nano-gpt.com'],
+    about: 'Pay-per-prompt multi-crypto LLM router supporting 600+ open and frontier models with no subscription or KYC.',
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://api.nano-gpt.com/api/v1/models?detailed=true',
+        probe: 'json',
+        evidence: 'HTTP 200 JSON exposing 605 models with per-1M pricing metadata.',
+        ownTimestamp: false,
+      },
+    ],
+    coverage: {
+      models_count: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      volume_usd: absent('No public settlement volume endpoint published.'),
+      active_sellers: absent('Single-operator multi-crypto relay gateway.'),
+    },
+  },
+  {
+    slug: 'nous',
+    name: 'Nous Research',
+    family: 'compute',
+    chain: 'solana',
+    homepages: ['https://nousresearch.com', 'https://portal.nousresearch.com'],
+    about: 'Open-weight AI research collective and Psyche decentralized training/inference network on Solana.',
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://inference-api.nousresearch.com/v1/models',
+        probe: 'json',
+        evidence: 'HTTP 200 JSON listing 473 models with is_open_weight classification flags.',
+        ownTimestamp: false,
+      },
+    ],
+    coverage: {
+      models_count: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      volume_usd: absent('No public inference settlement volume endpoint published.'),
+    },
+  },
+  {
+    slug: 'gray',
+    name: 'Gray',
+    family: 'router',
+    chain: 'ethereum',
+    homepages: ['https://gray.ai'],
+    about: 'Anonymous resale market for AI inference (MegaETH ecosystem) where independent providers compete on price with a 5% buyer fee.',
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://api.gray.ai/v1/models',
+        probe: 'json',
+        evidence: 'HTTP 200 JSON listing 53 models with per-token and per-1M pricing, cache-read rates, and context lengths.',
+        ownTimestamp: false,
+      },
+    ],
+    coverage: {
+      models_count: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      price_in_per_1m: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      price_out_per_1m: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      volume_usd: absent('No public settlement volume or usage endpoint published yet.'),
+      active_sellers: absent('Provider identities are intentionally anonymous on Gray.'),
+    },
+  },
+  {
+    slug: 'minirouter',
+    name: 'MiniRouter',
+    family: 'router',
+    chain: 'multi',
+    homepages: ['https://minirouter.sh'],
+    about: 'No-account multi-model AI gateway exposing 350+ frontier and open-weight models from one prepaid crypto balance.',
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://api.minirouter.sh/v1/models',
+        probe: 'json',
+        evidence: 'HTTP 200 JSON listing 351 models with per-token input/output/cache pricing and context_window metadata.',
+        ownTimestamp: false,
+      },
+    ],
+    coverage: {
+      models_count: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      price_in_per_1m: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      price_out_per_1m: { status: 'observed', adapter: 'catalog', class: 'observed' },
+      volume_usd: absent('No public settlement volume endpoint published yet.'),
+      active_sellers: absent('Single-operator gateway relaying upstream model providers.'),
+    },
+  },
+  {
+    slug: 'cyber',
+    name: 'Cyber',
+    family: 'router',
+    chain: 'ethereum',
+    homepages: ['https://cyber.co', 'https://models.cyber.co/docs'],
+    about: 'Crypto-native AI inference gateway serving DeepSeek, Kimi, and on-chain social/crypto data APIs.',
+    sources: [
+      {
+        adapterClass: 'catalog',
+        endpoint: 'https://models.cyber.co/v1/models',
+        probe: 'key-required',
+        evidence: 'HTTP 401 Unauthorized without an API key; https://cyber.co/ and https://models.cyber.co/docs return HTTP 200.',
+        ownTimestamp: false,
+      },
+    ],
+    coverage: {
+      models_count: unverified('https://models.cyber.co/v1/models requires an API key (HTTP 401).', 'key'),
+      volume_usd: absent('No public inference settlement volume endpoint published.'),
+      active_sellers: absent('Single-operator inference and crypto-data API gateway.'),
+    },
+  },
+];
+
+/** Which metrics belong to the canonical L1 comparison, in fixed order (plan §6). */
+export const CORE_METRICS: Metric[] = [
+  'volume_usd',
+  'tokens_total',
+  'requests_count',
+  'active_sellers',
+  'active_buyers',
+  'savings_pct_median',
+  'health_pct',
+];
+
+export const FAMILY_LABELS: Record<Family, string> = {
+  compute: 'Compute market',
+  subnet: 'Subnet',
+  router: 'Router / aggregator',
+  tee: 'TEE / private',
+  standalone: 'Standalone / other',
+};
+
+export type Tier = 'A' | 'B' | 'C' | 'D';
+
+/**
+ * Tier is derived from coverage, never hand-written (plan §5).
+ *
+ *   A - settlement volume + sellers + models
+ *   B - a real market: prices or offers or token counts
+ *   C - only token economics
+ *   D - catalog only: it exists and has been claimed
+ */
+export function computeTier(p: Protocol): Tier {
+  // Only data we actually hold counts toward a tier. `unverified` must never
+  // promote a protocol: it is a gap in our pipeline, not evidence of a market.
+  const has = (m: Metric) => {
+    const c = p.coverage[m];
+    return c?.status === 'observed' || c?.status === 'derived';
+  };
+
+  const settlement = has('volume_usd') || has('settles_count');
+  const sellers = has('active_sellers');
+  const models = has('models_count');
+  const market =
+    has('price_in_per_1m') ||
+    has('offers_count') ||
+    has('tokens_total') ||
+    has('tokens_24h') ||
+    has('tokens_24h_openrouter') ||
+    has('gpu_allocatable');
+  const tokenOnly = has('mcap');
+
+  if (settlement && sellers && models) return 'A';
+  if (market) return 'B';
+  if (tokenOnly) return 'C';
+  return 'D';
+}
+
+/** Human-readable reasons why a metric is missing, for tooltips and /coverage. */
+export function absenceReasons(p: Protocol): Array<{ metric: Metric; reason: string }> {
+  const out: Array<{ metric: Metric; reason: string }> = [];
+  for (const [metric, cov] of Object.entries(p.coverage)) {
+    if (cov && cov.status === 'absent') out.push({ metric: metric as Metric, reason: cov.reason });
+  }
+  return out;
+}
+
+/** Metrics we could not verify — a gap in OUR coverage, not in the protocol. */
+export function unverifiedReasons(
+  p: Protocol,
+): Array<{ metric: Metric; reason: string; blocker: Blocker }> {
+  const out: Array<{ metric: Metric; reason: string; blocker: Blocker }> = [];
+  for (const [metric, cov] of Object.entries(p.coverage)) {
+    if (cov && cov.status === 'unverified') out.push({ metric: metric as Metric, reason: cov.reason, blocker: cov.blocker });
+  }
+  return out;
+}
+
+/** Plain-language rendering of a blocker. Used wherever a gap has to explain itself. */
+export const BLOCKER_LABELS: Record<Blocker, string> = {
+  network: 'our network could not reach it',
+  key: 'we do not hold an API key for it',
+  'origin-down': 'the origin was down when we probed',
+  retired: 'the endpoint was retired and no replacement is known',
+  'not-built': 'we have not built a reader for it yet',
+  truncated: 'the payload truncates it, so a sum would undercount',
+  'upstream-missing': 'the upstream source lacks the input',
+};
+
+/**
+ * A metric with no coverage entry at all is not evidence of absence. Nobody has looked, or nobody
+ * has written the reader yet. That is `unverified` with a `not-built` blocker: it counts against
+ * our coverage, never against the protocol. Silence is not a zero and is not an `absent`.
+ */
+export const NO_READER_REASON =
+  'No reader or probe is recorded for this metric yet: we have not established whether the protocol publishes it.';
+
+/**
+ * What we can say about one protocol × metric cell, before looking at the snapshot.
+ *
+ * `reader` means we know how to read the metric — it does NOT mean a number exists in this
+ * snapshot; the caller checks the snapshot and falls back to "not in this snapshot".
+ */
+export type CellDisposition =
+  | { kind: 'reader'; class: DataClass; formula?: string }
+  | { kind: 'absent'; reason: string }
+  | { kind: 'unverified'; reason: string; blocker: Blocker };
+
+export function cellDisposition(p: Protocol, metric: Metric): CellDisposition {
+  const cov = p.coverage[metric];
+  if (!cov) return { kind: 'unverified', reason: NO_READER_REASON, blocker: 'not-built' };
+  if (cov.status === 'absent') return { kind: 'absent', reason: cov.reason };
+  if (cov.status === 'unverified') return { kind: 'unverified', reason: cov.reason, blocker: cov.blocker };
+  return cov.status === 'derived'
+    ? { kind: 'reader', class: cov.class, formula: cov.formula }
+    : { kind: 'reader', class: cov.class };
+}
+
+export type BlockerCount = { blocker: Blocker; count: number };
+
+/** Gap counters over the declared roster coverage. Counted at runtime; never copied from a doc. */
+export function coverageDebt(): { absent: number; unverified: number; byBlocker: BlockerCount[] } {
+  let absent = 0;
+  const blockers = new Map<Blocker, number>();
+  for (const p of PROTOCOLS) {
+    for (const cov of Object.values(p.coverage)) {
+      if (!cov) continue;
+      if (cov.status === 'absent') absent += 1;
+      else if (cov.status === 'unverified') blockers.set(cov.blocker, (blockers.get(cov.blocker) ?? 0) + 1);
+    }
+  }
+  const byBlocker = [...blockers.entries()]
+    .map(([blocker, count]) => ({ blocker, count }))
+    .sort((a, b) => b.count - a.count || a.blocker.localeCompare(b.blocker));
+  return { absent, unverified: byBlocker.reduce((a, b) => a + b.count, 0), byBlocker };
+}
+
+export function rosterSummary() {
+  return PROTOCOLS.map((p) => {
+    const covs = Object.values(p.coverage);
+    return {
+      slug: p.slug,
+      name: p.name,
+      family: p.family,
+      tier: computeTier(p),
+      held: covs.filter((c) => c && (c.status === 'observed' || c.status === 'derived')).length,
+      absent: absenceReasons(p).length,
+      unverified: unverifiedReasons(p).length,
+    };
+  });
+}

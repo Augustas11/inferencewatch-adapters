@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://inference.watch/specs/telemetry-v1.schema.json",
+  "title": "inference.watch Telemetry v1",
+  "description": "Keyless, unauthenticated public JSON format for decentralized AI inference networks seeking Stage 2 Verifiable Market status on inference.watch.",
+  "type": "object",
+  "required": ["schema", "protocol", "generated_at", "window", "tokens_in_24h", "tokens_out_24h", "requests_24h"],
+  "additionalProperties": true,
+  "properties": {
+    "schema": {
+      "const": "inference.watch/telemetry/v1"
+    },
+    "protocol": {
+      "type": "string",
+      "pattern": "^[a-z0-9-]+$",
+      "description": "Canonical protocol slug on inference.watch (e.g. venice, nearai, chutes, akashml)."
+    },
+    "generated_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "UTC ISO-8601 timestamp published by the protocol (ownTimestamp)."
+    },
+    "window": {
+      "type": "string",
+      "enum": ["24h_utc_completed", "24h_rolling"],
+      "description": "Explicit aggregation window definition."
+    },
+    "tokens_in_24h": {
+      "type": "number",
+      "minimum": 0,
+      "description": "Billable input tokens served over the window (excluding cached prefill if tokens_cached_24h is reported separately, or total input with tokens_cached_24h explicitly populated)."
+    },
+    "tokens_out_24h": {
+      "type": "number",
+      "minimum": 0,
+      "description": "Output completion tokens served over the window."
+    },
+    "tokens_cached_24h": {
+      "type": ["number", "null"],
+      "minimum": 0,
+      "description": "Prompt-cache hit tokens over the window, or null if cache separation is not tracked."
+    },
+    "requests_24h": {
+      "type": "number",
+      "minimum": 0
+    },
+    "settled_usd_24h": {
+      "type": ["number", "null"],
+      "minimum": 0,
+      "description": "Actual buyer-paid USD settled for inference (excluding token emissions or free promo credits)."
+    },
+    "protocol_fee_usd_24h": {
+      "type": ["number", "null"],
+      "minimum": 0,
+      "description": "Observed protocol take / fee revenue over the window."
+    },
+    "active_providers": {
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "models_url": {
+      "type": ["string", "null"],
+      "format": "uri",
+      "description": "Keyless OpenAI-compatible /v1/models JSON endpoint with per-1M input/output pricing."
+    },
+    "attestation": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["none", "intel-tdx", "nvidia-cc", "amd-sev-snp", "aws-nitro", "mixed"]
+        },
+        "verifier_url": {
+          "type": ["string", "null"],
+          "format": "uri"
+        }
+      },
+      "required": ["type"]
+    }
+  }
+}

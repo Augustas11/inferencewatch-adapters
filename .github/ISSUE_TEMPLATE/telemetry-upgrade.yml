@@ -1,0 +1,42 @@
+name: Telemetry / Stage 2 Upgrade
+description: Submit public keyless telemetry endpoints to upgrade an existing network on inference.watch from Stage 0 or Stage 1 to Stage 2.
+title: "[Telemetry] <Protocol Name> — Stage upgrade"
+labels: ["telemetry-upgrade"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Submit unauthenticated, read-only JSON endpoints so `inference.watch` can verify full native telemetry for your network.
+        See [specs/telemetry-v1.schema.json](https://github.com/theYahia/inferencewatch-adapters/blob/main/specs/telemetry-v1.schema.json) for the recommended format.
+  - type: input
+    id: protocol
+    attributes:
+      label: Protocol Name & Slug
+      placeholder: "e.g. Venice (venice), NEAR AI (nearai), Chutes (chutes)"
+    validations:
+      required: true
+  - type: input
+    id: stats_url
+    attributes:
+      label: Keyless 24h Usage / Settlement JSON URL
+      description: Public HTTPS endpoint returning 24h token counts, request counts, and/or settled USD with an explicit UTC window.
+      placeholder: "https://api.example.com/v1/stats/summary"
+    validations:
+      required: true
+  - type: input
+    id: models_url
+    attributes:
+      label: Keyless Models & Pricing JSON URL (optional)
+      placeholder: "https://api.example.com/v1/models"
+  - type: input
+    id: attestation_url
+    attributes:
+      label: Hardware TEE Attestation Verifier URL (optional)
+      placeholder: "https://..."
+  - type: textarea
+    id: notes
+    attributes:
+      label: Measurement Definitions & Notes
+      description: State explicitly whether prompt-cache tokens are separated from uncached tokens, whether USD reflects buyer spend vs. token emissions, and the UTC timestamp field.
+    validations:
+      required: true

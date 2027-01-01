@@ -1,0 +1,37 @@
+name: Add New DeAI Network
+description: Propose a new decentralized AI inference or compute network to track on inference.watch.
+title: "[Network] Add <Protocol Name>"
+labels: ["new-protocol"]
+body:
+  - type: input
+    id: name
+    attributes:
+      label: Network Name & Homepage
+      placeholder: "Example AI — https://example.ai"
+    validations:
+      required: true
+  - type: dropdown
+    id: family
+    attributes:
+      label: Architecture Family
+      options:
+        - compute (GPU / lease market)
+        - router (P2P / aggregator)
+        - subnet (Bittensor / dTAO)
+        - tee (Confidential AI / hardware enclave)
+        - standalone (Dedicated inference network)
+    validations:
+      required: true
+  - type: input
+    id: endpoints
+    attributes:
+      label: Public Keyless JSON Endpoints
+      description: Provide working unauthenticated HTTPS endpoints (models, pricing, 24h tokens, settled USD, or on-chain contract/RPC).
+      placeholder: "https://api.example.ai/v1/models"
+    validations:
+      required: true
+  - type: textarea
+    id: tokenomics
+    attributes:
+      label: Token & Value-Capture Mechanics (optional)
+      description: Token ticker (only if live), chain, fee take-rate, and how protocol usage accrues to token holders (or explicitly state if no token / 0% fee).

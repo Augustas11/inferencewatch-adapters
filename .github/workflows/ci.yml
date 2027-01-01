@@ -1,0 +1,47 @@
+name: Adapter CI & Security Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install TypeScript devDependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Typecheck (strict erasableSyntaxOnly)
+        run: npm run typecheck
+
+      - name: Static Security & SSRF Gate
+        run: npm run check:security
+
+      - name: Offline Roster, Rosette & Adapter Schema Check
+        run: npm run test:adapter -- --offline
+
+      - name: Smoke-test Local Zero-Dep MCP Server
+        run: |
+          printf '%s\n%s\n%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+            '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
+            '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_networks","arguments":{"chain":"base"}}}' \
+            | node mcp/server.ts | node -e '
+              const lines = require("fs").readFileSync(0, "utf8").trim().split("\n").map(l => JSON.parse(l));
+              if (lines.length !== 3) throw new Error("Expected 3 JSON-RPC responses, got " + lines.length);
+              if (lines[0].result.serverInfo.name !== "inference-watch-mcp") throw new Error("Bad initialize");
+              if (lines[1].result.tools.length < 4) throw new Error("Expected >=4 tools");
+              const payload = JSON.parse(lines[2].result.content[0].text);
+              if (payload.total < 1) throw new Error("Expected >=1 Base network");
+              console.log("MCP smoke test PASS:", lines[1].result.tools.length, "tools,", payload.total, "Base networks");
+            '
